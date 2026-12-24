@@ -1,0 +1,1073 @@
+diff -ruN orig/engine/runtime/spu/spu_channels.c B4S-PS3-sd845/engine/runtime/spu/spu_channels.c
+--- orig/engine/runtime/spu/spu_channels.c	2026-12-01 07:35:39.000000000 +0000
++++ B4S-PS3-sd845/engine/runtime/spu/spu_channels.c	2026-12-24 19:32:15.203289230 +0000
+@@ -1341,6 +1341,9 @@
+ 
+     ctx->status = SPU_STATUS_WAITING_CHANNEL;
+     yz_lockstep_block_begin(ctx);          /* release the run token before the OS wait */
++#ifndef _WIN32
++    { extern void spu_task_slots_block_begin(void); spu_task_slots_block_begin(); }   /* B4S research */
++#endif
+     {
+         unsigned long long start = GetTickCount64(), next_hb = 2000;
+         while (!spu_ch_ready(ctx, channel)) {
+@@ -1364,6 +1367,9 @@
+             }
+         }
+     }
++#ifndef _WIN32
++    { extern void spu_task_slots_block_end(void); spu_task_slots_block_end(); }
++#endif
+     yz_lockstep_block_end(ctx);            /* rejoin the rotation, reacquire the token */
+     if (ft_t0) spu_ft_wait_span(ctx, channel, ft_t0);
+     ctx->status = SPU_STATUS_RUNNING;
+diff -ruN orig/engine/runtime/spu/spu_helpers.h B4S-PS3-sd845/engine/runtime/spu/spu_helpers.h
+--- orig/engine/runtime/spu/spu_helpers.h	2026-12-01 07:35:39.000000000 +0000
++++ B4S-PS3-sd845/engine/runtime/spu/spu_helpers.h	2026-12-24 19:32:15.216764274 +0000
+@@ -2588,4 +2588,160 @@
+ static inline u128 spu_fsmb(u128 a) { return spu_fsmb_ref(a); }
+ #endif
+ 
++/* B4S research (research/spu-xfloat): SPU_XFLOAT_APPROX_SWITCH, a per-TU opt-in. In a TU built with it,
++ * spu_fa/fs/fm/fma/fms/fnms check g_spu_xfloat_approx at run time and, when it is set, use the host's own
++ * single-precision ops (round to nearest, not the SPU's truncation) with the SPU's range rules applied to
++ * the operands and the result instead of per-lane exactness:
++ *  - an operand with biased exponent 0 is +0 (the SPU has no denormals);
++ *  - an operand with biased exponent 255 is +-FLT_MAX (the SPU has no Inf/NaN; its extended range is
++ *    clamped, so Inf-Inf, Inf*0 and NaN cannot arise);
++ *  - a result with biased exponent 0 is +0, one that overflowed is +-FLT_MAX.
++ * So the mode cannot create NaN or Inf from any input. It differs from the exact helpers by rounding
++ * (RN vs RZ, <= 1 ulp per op) and by the clamp of extended-range values. fma is fused on arm64 (vfmaq)
++ * and unfused on x86 (SSE4.1 has no FMA): the x86 A/B does not exercise arm64's rounding of fma.
++ * Off (0) the exact helpers above run unchanged.
++ *
++ * SPU_XFLOAT_SHADOW (implies the switch): every switched op computes both forms, returns the EXACT one
++ * (behaviour unchanged) and counts, per op kind, lanes, lanes that differ (and their ulp distance),
++ * exact results in the extended range (biased exponent 255), operands in the extended range, raw approx
++ * results that were Inf/NaN before the clamp, and Inf*0-shaped multiplies (an extended-range factor times
++ * a zero). g_spu_xfloat_shadow[] lives in spu_workload.c and is written to <xfloat CTL>.stats. */
++#if defined(SPU_XFLOAT_SHADOW) && !defined(SPU_XFLOAT_APPROX_SWITCH)
++#define SPU_XFLOAT_APPROX_SWITCH 1
++#endif
++#ifdef SPU_XFLOAT_APPROX_SWITCH
++#ifdef __cplusplus
++extern "C" {
++#endif
++extern int g_spu_xfloat_approx;
++/* per op kind (0 fa, 1 fs, 2 fm, 3 fma/fms/fnms): lanes, differ, ulp_sum, ulp_max, exact_ext, in_ext,
++ * approx_nonfinite_raw, inf_times_zero, signed_zero (+0 vs -0 only), opposite_sign (non-zero, signs differ);
++ * ulp_sum/ulp_max count only same-sign differences */
++extern unsigned long long g_spu_xfloat_shadow[4][10];
++/* the lifted code that produced extended-range exact results (spu_workload.c, written to the stats file) */
++void spu__ap_note_site(void* ret, unsigned long long n);
++#ifdef __cplusplus
++}
++#endif
++#define SPU__AP_SIGN 0x80000000u
++#define SPU__AP_EXP  0x7F800000u
++#define SPU__AP_MAXF 0x7F7FFFFFu
++#if defined(__ARM_NEON)
++static inline uint32x4_t spu__ap_fix(uint32x4_t x) {       /* exp 0 -> +0, exp 255 -> +-FLT_MAX */
++    const uint32x4_t e = vandq_u32(x, vdupq_n_u32(SPU__AP_EXP));
++    const uint32x4_t big = vceqq_u32(e, vdupq_n_u32(SPU__AP_EXP));
++    const uint32x4_t z = vceqq_u32(e, vdupq_n_u32(0));
++    x = vbslq_u32(big, vorrq_u32(vandq_u32(x, vdupq_n_u32(SPU__AP_SIGN)), vdupq_n_u32(SPU__AP_MAXF)), x);
++    return vbicq_u32(x, z);
++}
++static inline float32x4_t spu__ap_in(const u128* v) { return vreinterpretq_f32_u32(spu__ap_fix(vld1q_u32(v->_u32))); }
++static inline u128 spu__ap_out(float32x4_t f) { u128 r; vst1q_u32(r._u32, spu__ap_fix(vreinterpretq_u32_f32(f))); return r; }
++static inline u128 spu__ap_raw(float32x4_t f) { u128 r; vst1q_u32(r._u32, vreinterpretq_u32_f32(f)); return r; }
++static inline float32x4_t spu__ap_fa_f(u128 a, u128 b) { return vaddq_f32(spu__ap_in(&a), spu__ap_in(&b)); }
++static inline float32x4_t spu__ap_fs_f(u128 a, u128 b) { return vsubq_f32(spu__ap_in(&a), spu__ap_in(&b)); }
++static inline float32x4_t spu__ap_fm_f(u128 a, u128 b) { return vmulq_f32(spu__ap_in(&a), spu__ap_in(&b)); }
++static inline float32x4_t spu__ap_fma_f(u128 a, u128 b, u128 c, int negp, int negc) {
++    float32x4_t x = spu__ap_in(&a), y = spu__ap_in(&b), z = spu__ap_in(&c);
++    if (negp) x = vnegq_f32(x);
++    if (negc) z = vnegq_f32(z);
++    return vfmaq_f32(z, x, y);                                /* fused */
++}
++#else
++#include <smmintrin.h>
++typedef __m128 spu__ap_vec;
++static inline __m128i spu__ap_fix(__m128i x) {
++    const __m128i e = _mm_and_si128(x, _mm_set1_epi32((int)SPU__AP_EXP));
++    const __m128i big = _mm_cmpeq_epi32(e, _mm_set1_epi32((int)SPU__AP_EXP));
++    const __m128i z = _mm_cmpeq_epi32(e, _mm_setzero_si128());
++    const __m128i clamp = _mm_or_si128(_mm_and_si128(x, _mm_set1_epi32((int)SPU__AP_SIGN)), _mm_set1_epi32((int)SPU__AP_MAXF));
++    x = _mm_blendv_epi8(x, clamp, big);
++    return _mm_andnot_si128(z, x);
++}
++static inline __m128 spu__ap_in(const u128* v) { return _mm_castsi128_ps(spu__ap_fix(_mm_loadu_si128((const __m128i*)v->_u32))); }
++static inline u128 spu__ap_out(__m128 f) { u128 r; _mm_storeu_si128((__m128i*)r._u32, spu__ap_fix(_mm_castps_si128(f))); return r; }
++static inline u128 spu__ap_raw(__m128 f) { u128 r; _mm_storeu_si128((__m128i*)r._u32, _mm_castps_si128(f)); return r; }
++static inline __m128 spu__ap_fa_f(u128 a, u128 b) { return _mm_add_ps(spu__ap_in(&a), spu__ap_in(&b)); }
++static inline __m128 spu__ap_fs_f(u128 a, u128 b) { return _mm_sub_ps(spu__ap_in(&a), spu__ap_in(&b)); }
++static inline __m128 spu__ap_fm_f(u128 a, u128 b) { return _mm_mul_ps(spu__ap_in(&a), spu__ap_in(&b)); }
++static inline __m128 spu__ap_fma_f(u128 a, u128 b, u128 c, int negp, int negc) {
++    __m128 p = _mm_mul_ps(spu__ap_in(&a), spu__ap_in(&b));   /* not fused: SSE4.1 has no FMA */
++    __m128 z = spu__ap_in(&c);
++    if (negp) p = _mm_xor_ps(p, _mm_set1_ps(-0.0f));
++    if (negc) z = _mm_xor_ps(z, _mm_set1_ps(-0.0f));
++    return _mm_add_ps(p, z);
++}
++#endif
++#define spu__ap_fa(a, b)            spu__ap_out(spu__ap_fa_f(a, b))
++#define spu__ap_fs(a, b)            spu__ap_out(spu__ap_fs_f(a, b))
++#define spu__ap_fm(a, b)            spu__ap_out(spu__ap_fm_f(a, b))
++#define spu__ap_fma(a, b, c, p, n)  spu__ap_out(spu__ap_fma_f(a, b, c, p, n))
++
++#ifdef SPU_XFLOAT_SHADOW
++static inline int spu__ap_isext(uint32_t w) { return (w & SPU__AP_EXP) == SPU__AP_EXP; }
++static inline int spu__ap_iszero(uint32_t w) { return (w & SPU__AP_EXP) == 0; }
++/* kind: 0 fa, 1 fs, 2 fm, 3 fma family; mul: the op multiplies a by b */
++/* noinline: __builtin_return_address(0) is then an address inside the lifted function that did the op */
++__attribute__((noinline)) static void spu__ap_tally(int kind, int mul, const u128* a, const u128* b, const u128* c,
++                                                    const u128* exact, const u128* raw, const u128* approx)
++{
++    unsigned long long d[10] = { 0 };
++    for (int i = 0; i < 4; i++) {
++        const uint32_t e = exact->_u32[i], q = approx->_u32[i];
++        d[0]++;
++        if (e != q) {
++            d[1]++;
++            if (((e ^ q) & SPU__AP_SIGN) == 0) {
++                const uint32_t m = (e & ~SPU__AP_SIGN) > (q & ~SPU__AP_SIGN) ? (e & ~SPU__AP_SIGN) - (q & ~SPU__AP_SIGN)
++                                                                            : (q & ~SPU__AP_SIGN) - (e & ~SPU__AP_SIGN);
++                d[2] += m;
++                if (m > d[3]) d[3] = m;
++            } else if (((e | q) & ~SPU__AP_SIGN) == 0) {
++                d[8]++;                                        /* +0 vs -0 */
++            } else {
++                d[9]++;                                        /* opposite signs, not both zero */
++            }
++        }
++        if (spu__ap_isext(e)) d[4]++;
++        if (spu__ap_isext(a->_u32[i]) || spu__ap_isext(b->_u32[i]) || (c && spu__ap_isext(c->_u32[i]))) d[5]++;
++        if (spu__ap_isext(raw->_u32[i])) d[6]++;
++        if (mul && ((spu__ap_isext(a->_u32[i]) && spu__ap_iszero(b->_u32[i])) ||
++                    (spu__ap_isext(b->_u32[i]) && spu__ap_iszero(a->_u32[i])))) d[7]++;
++    }
++    if (d[4]) spu__ap_note_site(__builtin_return_address(0), d[4]);
++    for (int k = 0; k < 10; k++) {
++        if (k == 3) {
++            unsigned long long cur = __atomic_load_n(&g_spu_xfloat_shadow[kind][3], __ATOMIC_RELAXED);
++            while (d[3] > cur && !__atomic_compare_exchange_n(&g_spu_xfloat_shadow[kind][3], &cur, d[3], 1,
++                                                              __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {}
++        } else if (d[k]) {
++            __atomic_fetch_add(&g_spu_xfloat_shadow[kind][k], d[k], __ATOMIC_RELAXED);
++        }
++    }
++}
++#define SPU__AP_SHADOW2(kind, mul, exactexpr, rawf) do { const u128 _e = (exactexpr); const u128 _r = spu__ap_raw(rawf); \
++    const u128 _q = spu__ap_out(rawf); spu__ap_tally(kind, mul, &a, &b, NULL, &_e, &_r, &_q); return _e; } while (0)
++#define SPU__AP_SHADOW3(mul, exactexpr, rawf) do { const u128 _e = (exactexpr); const u128 _r = spu__ap_raw(rawf); \
++    const u128 _q = spu__ap_out(rawf); spu__ap_tally(3, mul, &a, &b, &c, &_e, &_r, &_q); return _e; } while (0)
++static inline u128 spu__sw_fa(u128 a, u128 b)  { SPU__AP_SHADOW2(0, 0, spu_fa(a, b), spu__ap_fa_f(a, b)); }
++static inline u128 spu__sw_fs(u128 a, u128 b)  { SPU__AP_SHADOW2(1, 0, spu_fs(a, b), spu__ap_fs_f(a, b)); }
++static inline u128 spu__sw_fm(u128 a, u128 b)  { SPU__AP_SHADOW2(2, 1, spu_fm(a, b), spu__ap_fm_f(a, b)); }
++static inline u128 spu__sw_fma(u128 a, u128 b, u128 c)  { SPU__AP_SHADOW3(1, spu_fma(a, b, c), spu__ap_fma_f(a, b, c, 0, 0)); }
++static inline u128 spu__sw_fms(u128 a, u128 b, u128 c)  { SPU__AP_SHADOW3(1, spu_fms(a, b, c), spu__ap_fma_f(a, b, c, 0, 1)); }
++static inline u128 spu__sw_fnms(u128 a, u128 b, u128 c) { SPU__AP_SHADOW3(1, spu_fnms(a, b, c), spu__ap_fma_f(a, b, c, 1, 0)); }
++#else
++static inline u128 spu__sw_fa(u128 a, u128 b)  { return g_spu_xfloat_approx ? spu__ap_fa(a, b) : spu_fa(a, b); }
++static inline u128 spu__sw_fs(u128 a, u128 b)  { return g_spu_xfloat_approx ? spu__ap_fs(a, b) : spu_fs(a, b); }
++static inline u128 spu__sw_fm(u128 a, u128 b)  { return g_spu_xfloat_approx ? spu__ap_fm(a, b) : spu_fm(a, b); }
++static inline u128 spu__sw_fma(u128 a, u128 b, u128 c)  { return g_spu_xfloat_approx ? spu__ap_fma(a, b, c, 0, 0) : spu_fma(a, b, c); }
++static inline u128 spu__sw_fms(u128 a, u128 b, u128 c)  { return g_spu_xfloat_approx ? spu__ap_fma(a, b, c, 0, 1) : spu_fms(a, b, c); }
++static inline u128 spu__sw_fnms(u128 a, u128 b, u128 c) { return g_spu_xfloat_approx ? spu__ap_fma(a, b, c, 1, 0) : spu_fnms(a, b, c); }
++#endif
++#define spu_fa(a, b)      spu__sw_fa(a, b)
++#define spu_fs(a, b)      spu__sw_fs(a, b)
++#define spu_fm(a, b)      spu__sw_fm(a, b)
++#define spu_fma(a, b, c)  spu__sw_fma(a, b, c)
++#define spu_fms(a, b, c)  spu__sw_fms(a, b, c)
++#define spu_fnms(a, b, c) spu__sw_fnms(a, b, c)
++#endif /* SPU_XFLOAT_APPROX_SWITCH */
++
+ #endif /* SPU_HELPERS_H */
+diff -ruN orig/engine/runtime/spu/spu_task_slots.h B4S-PS3-sd845/engine/runtime/spu/spu_task_slots.h
+--- orig/engine/runtime/spu/spu_task_slots.h	1970-01-01 00:00:00.000000000 +0000
++++ B4S-PS3-sd845/engine/runtime/spu/spu_task_slots.h	2026-12-24 19:32:15.200855788 +0000
+@@ -0,0 +1,409 @@
++/*
++ * ps3recomp (B4S research) - a bounded SPU task scheduler: N run slots, like N SPUs (POSIX)
++ *
++ * spu_task_pool.h starts every async SPU task at once on a host thread of its own, so a frame that creates
++ * ~40 SPURS tasks in a burst runs ~40 host threads at once. On an 8-core big.LITTLE phone that is 40
++ * runnable threads, each running one task per frame on a cold core, plus a futex hand-off per task.
++ *
++ * Here at most `slots` tasks run at once, as on a PS3, where SPURS runs at most one task per SPU and a
++ * task that waits for a signal is swapped out:
++ *  - submit: a free slot starts the task now, on the most recently idled worker (LIFO, so a few workers
++ *    stay hot and look busy to the host scheduler), else on a new worker; with no free slot it is queued.
++ *  - A worker that finishes a task takes the next queued one itself (no hand-off) before going idle.
++ *  - A task that blocks (a channel wait, WAIT_SIGNAL) gives its slot up for the wait
++ *    (spu_task_slots_block_begin_on/end_on), so a queued task that would satisfy the wait can run.
++ *  - Progress guarantee: a task may also wait by polling memory, which does not give its slot up. If
++ *    tasks are queued and no task has finished or blocked for the stall threshold, a monitor starts one
++ *    queued task beyond the limit. The threshold is max(stall_ms, stall_mult x the mean task run time),
++ *    so a slower host (longer tasks) does not trip it by being slow. The monitor sleeps until the
++ *    threshold could next be reached, not on a fixed tick, and not at all while nothing is queued.
++ *  - An idle worker spins up to `spin_us` for new work before it sleeps on its own condvar (a targeted
++ *    wake, no broadcast), and exits after idle_ms without work. Timed waits use CLOCK_MONOTONIC.
++ *  - Optional CPU affinity for the workers (e.g. the big cores).
++ *
++ * Header-only, POSIX only. The caller owns the item memory, as with spu_task_pool.h.
++ * tests/test_spu_task_slots.c drives it directly.
++ */
++#ifndef PS3RECOMP_SPU_TASK_SLOTS_H
++#define PS3RECOMP_SPU_TASK_SLOTS_H
++
++#if !defined(_WIN32)
++#include <errno.h>
++#include <pthread.h>
++#include <sched.h>
++#include <stddef.h>
++#include <stdint.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <time.h>
++#if defined(__linux__) || defined(__ANDROID__)
++#include <sys/syscall.h>
++#include <unistd.h>
++#endif
++
++typedef struct spu_slot_item {
++    void (*run)(void* arg);
++    void* arg;
++    struct spu_slot_item* next;
++    uint64_t enq_ns;                 /* when it was queued (for the queue-wait counters) */
++} spu_slot_item;
++
++typedef struct spu_slot_worker {
++    pthread_cond_t cv;
++    spu_slot_item* job;              /* assigned, not yet started (written under mu, read by a spinner) */
++    struct spu_slot_worker* next_idle;
++    int sleeping;                    /* in pthread_cond_timedwait: the giver must signal */
++    int id;
++} spu_slot_worker;
++
++typedef struct spu_task_slots {
++    pthread_mutex_t mu;
++    pthread_cond_t  mon_cv;          /* CLOCK_MONOTONIC (spu_task_slots_init) */
++    int      inited;
++    spu_slot_item*  head;
++    spu_slot_item*  tail;
++    unsigned queued;
++    unsigned running;                /* tasks holding a slot (can exceed slots by the monitor's overflow) */
++    unsigned slots;
++    unsigned threads;
++    spu_slot_worker* idle_top;       /* LIFO */
++    uint64_t last_progress_ns;       /* a task finished or blocked */
++    uint64_t task_ns_avg;            /* EWMA of task run time (1/8 weight), for the stall threshold */
++    unsigned idle_ms, spin_us, stall_ms, stall_mult;
++    size_t   stack_size;
++    int      mon_started;
++    /* counters (under mu) */
++    unsigned long long tasks, direct, queued_total, overflow, blocks, created, spins_hit;
++    unsigned long long qwait_ns_total, qwait_ns_max;   /* queue wait of dequeued tasks; max since reset */
++    unsigned long long qwait_hist[8];  /* queue waits < 1, 2, 4, 8, 16, 32, 64 ms and >= 64 ms (cumulative) */
++    unsigned char cpus[1024 / 8];    /* affinity mask; all zero = none */
++    int      have_cpus;
++} spu_task_slots;
++
++static inline uint64_t spu_slots_now_ns(void)
++{
++    struct timespec ts;
++    clock_gettime(CLOCK_MONOTONIC, &ts);
++    return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
++}
++
++static inline struct timespec spu_slots_abs(uint64_t ns)
++{
++    struct timespec t;
++    t.tv_sec = (time_t)(ns / 1000000000ull);
++    t.tv_nsec = (long)(ns % 1000000000ull);
++    return t;
++}
++
++static inline void spu_slots_cond_init(pthread_cond_t* cv)
++{
++    pthread_condattr_t a;
++    pthread_condattr_init(&a);
++#if !defined(__APPLE__)
++    pthread_condattr_setclock(&a, CLOCK_MONOTONIC);
++#endif
++    pthread_cond_init(cv, &a);
++    pthread_condattr_destroy(&a);
++}
++
++static inline void spu_slots_relax(void)
++{
++#if defined(__aarch64__)
++    __asm__ __volatile__("yield" ::: "memory");
++#elif defined(__x86_64__) || defined(__i386__)
++    __builtin_ia32_pause();
++#endif
++}
++
++/* "4-7" or "0,2,4,6" */
++static inline void spu_slots_parse_cpus(spu_task_slots* s, const char* list)
++{
++    memset(s->cpus, 0, sizeof s->cpus);
++    s->have_cpus = 0;
++    if (!list || !*list) return;
++    const char* p = list;
++    while (*p) {
++        char* e;
++        long a = strtol(p, &e, 10);
++        if (e == p) break;
++        long b = a;
++        if (*e == '-') { p = e + 1; b = strtol(p, &e, 10); }
++        for (long c = a; c <= b && c >= 0 && c < 1024; c++) { s->cpus[c / 8] |= (unsigned char)(1u << (c % 8)); s->have_cpus = 1; }
++        p = (*e == ',') ? e + 1 : e;
++        if (e == p && *p) break;
++    }
++}
++
++static inline void spu_slots_pin_self(spu_task_slots* s)
++{
++#if defined(__linux__) || defined(__ANDROID__)
++    if (!s->have_cpus) return;
++    cpu_set_t set;
++    CPU_ZERO(&set);
++    for (int c = 0; c < 1024 && c < CPU_SETSIZE; c++)
++        if (s->cpus[c / 8] & (1u << (c % 8))) CPU_SET(c, &set);
++    sched_setaffinity((pid_t)syscall(SYS_gettid), sizeof set, &set);
++#else
++    (void)s;
++#endif
++}
++
++/* The worker the current thread is, if it is one (for block_begin/end). Defined by the user of this header. */
++extern __thread spu_slot_worker* spu_slots_self;
++extern __thread spu_task_slots*  spu_slots_self_pool;
++
++/* Defaults; call before the first submit (or let the first submit do it). Caller holds no lock. */
++static inline void spu_task_slots_init(spu_task_slots* s, unsigned slots)
++{
++    pthread_mutex_lock(&s->mu);
++    if (!s->inited) {
++        spu_slots_cond_init(&s->mon_cv);
++        if (!s->slots) s->slots = slots ? slots : 1u;
++        if (!s->idle_ms) s->idle_ms = 2000u;
++        if (!s->stall_ms) s->stall_ms = 4u;
++        if (!s->stall_mult) s->stall_mult = 4u;
++        s->inited = 1;
++    }
++    pthread_mutex_unlock(&s->mu);
++}
++
++/* The stall threshold: max(stall_ms, stall_mult x mean task time). Caller holds mu. */
++static inline uint64_t spu_slots_stall_ns(const spu_task_slots* s)
++{
++    const uint64_t a = (uint64_t)s->stall_ms * 1000000ull, b = (uint64_t)s->stall_mult * s->task_ns_avg;
++    return a > b ? a : b;
++}
++
++static inline void spu_slots_enqueue(spu_task_slots* s, spu_slot_item* it)
++{
++    it->next = NULL;
++    it->enq_ns = spu_slots_now_ns();
++    if (s->tail) s->tail->next = it; else s->head = it;
++    s->tail = it;
++    s->queued++;
++    s->queued_total++;
++}
++
++static inline spu_slot_item* spu_slots_dequeue(spu_task_slots* s)
++{
++    spu_slot_item* it = s->head;
++    if (it) {
++        s->head = it->next;
++        if (!s->head) s->tail = NULL;
++        s->queued--;
++        const uint64_t w = spu_slots_now_ns() - it->enq_ns;
++        s->qwait_ns_total += w;
++        if (w > s->qwait_ns_max) s->qwait_ns_max = w;
++        { unsigned b = 0; uint64_t lim = 1000000ull; while (b < 7 && w >= lim) { b++; lim <<= 1; } s->qwait_hist[b]++; }
++    }
++    return it;
++}
++
++static void* spu_slots_worker_main(void* p);
++
++typedef struct { spu_task_slots* s; spu_slot_item* first; int id; } spu_slots_start;
++
++/* Start `it` on an idle worker or a new one. Caller holds mu and has counted the slot in `running`. */
++static inline int spu_slots_give(spu_task_slots* s, spu_slot_item* it)
++{
++    spu_slot_worker* w = s->idle_top;
++    if (w) {
++        s->idle_top = w->next_idle;
++        w->next_idle = NULL;
++        __atomic_store_n(&w->job, it, __ATOMIC_RELEASE);
++        if (w->sleeping) pthread_cond_signal(&w->cv); else s->spins_hit++;
++        return 1;
++    }
++    spu_slots_start* st = (spu_slots_start*)malloc(sizeof *st);
++    if (!st) return 0;
++    st->s = s; st->first = it; st->id = (int)s->created;
++    s->threads++;
++    s->created++;
++    pthread_t th;
++    pthread_attr_t attr;
++    pthread_attr_init(&attr);
++    if (s->stack_size) pthread_attr_setstacksize(&attr, s->stack_size);
++    int rc = pthread_create(&th, &attr, spu_slots_worker_main, st);
++    pthread_attr_destroy(&attr);
++    if (rc != 0) rc = pthread_create(&th, NULL, spu_slots_worker_main, st);
++    if (rc != 0) { s->threads--; s->created--; free(st); return 0; }
++    pthread_detach(th);
++    return 1;
++}
++
++/* Sleeps while nothing is queued; while work is queued, until the stall threshold could be reached. */
++static void* spu_slots_monitor(void* p)
++{
++    spu_task_slots* s = (spu_task_slots*)p;
++#if defined(__linux__) || defined(__ANDROID__)
++    pthread_setname_np(pthread_self(), "spuslots-mon");
++#endif
++    pthread_mutex_lock(&s->mu);
++    for (;;) {
++        if (!s->head) {
++            pthread_cond_wait(&s->mon_cv, &s->mu);   /* submit signals when the queue becomes non-empty */
++            continue;
++        }
++        const uint64_t due = s->last_progress_ns + spu_slots_stall_ns(s);
++        const uint64_t now = spu_slots_now_ns();
++        if (now < due) {
++            const struct timespec until = spu_slots_abs(due);
++            pthread_cond_timedwait(&s->mon_cv, &s->mu, &until);
++            continue;                                /* re-evaluate: progress may have moved `due` */
++        }
++        spu_slot_item* it = spu_slots_dequeue(s);
++        s->running++;
++        s->overflow++;
++        s->last_progress_ns = now;                   /* at most one extra per stall period */
++        if (!spu_slots_give(s, it)) { s->running--; it->next = s->head; s->head = it; if (!s->tail) s->tail = it; s->queued++; }
++    }
++    return NULL;
++}
++
++static void* spu_slots_worker_main(void* p)
++{
++    spu_slots_start st = *(spu_slots_start*)p;
++    free(p);
++    spu_task_slots* s = st.s;
++    spu_slot_worker self;
++    memset(&self, 0, sizeof self);
++    spu_slots_cond_init(&self.cv);
++    self.id = st.id;
++    spu_slots_self = &self;
++    spu_slots_self_pool = s;
++#if defined(__linux__) || defined(__ANDROID__)
++    { char nm[16]; snprintf(nm, sizeof nm, "spuslot%d", st.id); pthread_setname_np(pthread_self(), nm); }
++#endif
++    spu_slots_pin_self(s);
++    spu_slot_item* it = st.first;
++    for (;;) {
++        const uint64_t t0 = spu_slots_now_ns();
++        it->run(it->arg);          /* the run function may free the record `it` lives in */
++        const uint64_t t1 = spu_slots_now_ns();
++        pthread_mutex_lock(&s->mu);
++        s->last_progress_ns = t1;
++        s->task_ns_avg = s->task_ns_avg ? s->task_ns_avg - s->task_ns_avg / 8 + (t1 - t0) / 8 : (t1 - t0);
++        s->running--;
++        if (s->head && s->running < s->slots) {   /* keep the slot: take the next task here */
++            s->running++;
++            it = spu_slots_dequeue(s);
++            /* and if the limit was raised meanwhile, hand more queued tasks to other workers */
++            while (s->head && s->running < s->slots) {
++                spu_slot_item* more = spu_slots_dequeue(s);
++                s->running++;
++                if (!spu_slots_give(s, more)) { s->running--; more->next = s->head; s->head = more; if (!s->tail) s->tail = more; s->queued++; break; }
++            }
++            pthread_mutex_unlock(&s->mu);
++            continue;
++        }
++        /* idle: push on the LIFO stack, spin, then sleep */
++        self.job = NULL;
++        self.next_idle = s->idle_top;
++        s->idle_top = &self;
++        pthread_mutex_unlock(&s->mu);
++        it = NULL;
++        if (s->spin_us) {
++            const uint64_t until = spu_slots_now_ns() + (uint64_t)s->spin_us * 1000ull;
++            unsigned k = 0;
++            while (!(it = __atomic_load_n(&self.job, __ATOMIC_ACQUIRE))) {
++                spu_slots_relax();
++                if ((++k & 63) == 0 && spu_slots_now_ns() >= until) break;
++            }
++            if (it) continue;
++        }
++        pthread_mutex_lock(&s->mu);
++        const struct timespec until = spu_slots_abs(spu_slots_now_ns() + (uint64_t)s->idle_ms * 1000000ull);
++        int timed_out = 0;
++        self.sleeping = 1;
++        while (!(it = self.job) && !timed_out)
++            timed_out = pthread_cond_timedwait(&self.cv, &s->mu, &until) == ETIMEDOUT;
++        self.sleeping = 0;
++        if (!it) {
++            /* retire: unlink from the idle stack (it is still on it: nobody gave it a job) */
++            spu_slot_worker** pp = &s->idle_top;
++            while (*pp && *pp != &self) pp = &(*pp)->next_idle;
++            if (*pp) *pp = self.next_idle;
++            s->threads--;
++            pthread_mutex_unlock(&s->mu);
++            pthread_cond_destroy(&self.cv);
++            spu_slots_self = NULL;
++            spu_slots_self_pool = NULL;
++            return NULL;
++        }
++        pthread_mutex_unlock(&s->mu);
++    }
++}
++
++/* Run `run(arg)` in a slot: now if one is free, else when one frees up. 1 on success. */
++static inline int spu_task_slots_submit(spu_task_slots* s, spu_slot_item* it, void (*run)(void*), void* arg)
++{
++    it->run = run; it->arg = arg; it->next = NULL;
++    if (!s->inited) spu_task_slots_init(s, s->slots);
++    pthread_mutex_lock(&s->mu);
++    if (!s->mon_started) {
++        s->mon_started = 1;
++        s->last_progress_ns = spu_slots_now_ns();
++        pthread_t th;
++        if (pthread_create(&th, NULL, spu_slots_monitor, s) == 0) pthread_detach(th);
++    }
++    s->tasks++;
++    int ok = 1;
++    if (s->running < s->slots) {
++        s->running++;
++        s->direct++;
++        if (!spu_slots_give(s, it)) { s->running--; ok = 0; }
++    } else {
++        if (!s->head) {
++            s->last_progress_ns = spu_slots_now_ns();   /* the stall clock starts when work starts waiting */
++            pthread_cond_signal(&s->mon_cv);             /* the monitor sleeps while the queue is empty */
++        }
++        spu_slots_enqueue(s, it);
++    }
++    pthread_mutex_unlock(&s->mu);
++    return ok;
++}
++
++/* Called by a task about to block (a channel wait, WAIT_SIGNAL): its slot goes to a queued task. */
++static inline void spu_task_slots_block_begin_on(spu_task_slots* s)
++{
++    pthread_mutex_lock(&s->mu);
++    s->blocks++;
++    s->last_progress_ns = spu_slots_now_ns();
++    s->running--;
++    if (s->head && s->running < s->slots) {
++        spu_slot_item* it = spu_slots_dequeue(s);
++        s->running++;
++        if (!spu_slots_give(s, it)) { s->running--; it->next = s->head; s->head = it; if (!s->tail) s->tail = it; s->queued++; }
++    }
++    pthread_mutex_unlock(&s->mu);
++}
++
++/* ... and back from it: it runs again at once (possibly above the limit until a task ends). */
++static inline void spu_task_slots_block_end_on(spu_task_slots* s)
++{
++    pthread_mutex_lock(&s->mu);
++    s->running++;
++    pthread_mutex_unlock(&s->mu);
++}
++
++/* One line of counters for a stats file / log; `reset` clears qwait_ns_max. Caller holds no lock. */
++static inline int spu_task_slots_stats(spu_task_slots* s, char* buf, size_t n, int reset)
++{
++    pthread_mutex_lock(&s->mu);
++    const int r = snprintf(buf, n, "tasks=%llu direct=%llu queued=%llu overflow=%llu blocks=%llu spinhits=%llu "
++                           "threads=%u created=%llu slots=%u qwait_us_total=%llu qwait_us_max=%llu task_us_avg=%llu "
++                           "stall_us=%llu qwait_hist=%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu\n",
++                           s->tasks, s->direct, s->queued_total, s->overflow, s->blocks, s->spins_hit, s->threads,
++                           s->created, s->slots, s->qwait_ns_total / 1000ull, s->qwait_ns_max / 1000ull,
++                           (unsigned long long)(s->task_ns_avg / 1000ull),
++                           (unsigned long long)(spu_slots_stall_ns(s) / 1000ull), s->qwait_hist[0], s->qwait_hist[1],
++                           s->qwait_hist[2], s->qwait_hist[3], s->qwait_hist[4], s->qwait_hist[5], s->qwait_hist[6],
++                           s->qwait_hist[7]);
++    if (reset) s->qwait_ns_max = 0;
++    pthread_mutex_unlock(&s->mu);
++    return r;
++}
++#endif /* !_WIN32 */
++
++#endif /* PS3RECOMP_SPU_TASK_SLOTS_H */
+diff -ruN orig/engine/runtime/spu/spu_workload.c B4S-PS3-sd845/engine/runtime/spu/spu_workload.c
+--- orig/engine/runtime/spu/spu_workload.c	2026-12-01 07:35:39.000000000 +0000
++++ B4S-PS3-sd845/engine/runtime/spu/spu_workload.c	2026-12-24 19:32:15.218076243 +0000
+@@ -21,6 +21,7 @@
+ #include <errno.h>
+ #include "../platform/win32_compat.h"   /* LONG, InterlockedExchange, Sleep */
+ #include "spu_task_pool.h"              /* PS3RECOMP_SPU_TASK_POOL */
++#include "spu_task_slots.h"             /* PS3RECOMP_SPU_TASK_SLOTS (B4S research) */
+ #endif
+ #include "ps3emu/thread_name.h"
+ 
+@@ -502,6 +503,9 @@
+     uint32_t            taskid;
+ #ifndef _WIN32
+     spu_task_pool_item  pool_item;    /* PS3RECOMP_SPU_TASK_POOL hand-off */
++#ifndef _WIN32
++    spu_slot_item       slot_item;    /* PS3RECOMP_SPU_TASK_SLOTS hand-off */
++#endif
+ #endif
+ } spu_async_job;
+ 
+@@ -1298,6 +1302,163 @@
+ }
+ static void spu_async_pool_run(void* p) { spu_async_run((spu_async_job*)p); }
+ #endif
++/* B4S research (research/spu-xfloat): the switch read by SPU code built with SPU_XFLOAT_APPROX_SWITCH
++ * (spu_helpers.h). PS3RECOMP_SPU_XFLOAT_APPROX=1 sets it for the whole run; PS3RECOMP_SPU_XFLOAT_CTL=<file>
++ * makes a thread re-read it from the file every 250 ms, for an in-run A/B, and write the shadow counters
++ * (SPU code built with SPU_XFLOAT_SHADOW) and the sites that produced extended-range results to <file>.stats. */
++int g_spu_xfloat_approx;
++unsigned long long g_spu_xfloat_shadow[4][10];
++#define SPU_XF_SITES 32
++static void* s_xf_site[SPU_XF_SITES];
++static unsigned long long s_xf_site_n[SPU_XF_SITES];
++void spu__ap_note_site(void* ret, unsigned long long n)
++{
++    for (int i = 0; i < SPU_XF_SITES; i++) {
++        void* cur = __atomic_load_n(&s_xf_site[i], __ATOMIC_ACQUIRE);
++        if (cur == ret) { __atomic_fetch_add(&s_xf_site_n[i], n, __ATOMIC_RELAXED); return; }
++        if (!cur) {
++            void* expect = NULL;
++            if (__atomic_compare_exchange_n(&s_xf_site[i], &expect, ret, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE) || expect == ret) {
++                __atomic_fetch_add(&s_xf_site_n[i], n, __ATOMIC_RELAXED);
++                return;
++            }
++        }
++    }
++}
++#ifndef _WIN32
++#include <dlfcn.h>
++static void* spu_xfloat_ctl_thread(void* p)
++{
++    const char* path = (const char*)p;
++    char stats_path[1024], tmp_path[1040];
++    snprintf(stats_path, sizeof stats_path, "%s.stats", path);
++    snprintf(tmp_path, sizeof tmp_path, "%s.stats.tmp", path);
++    static const char* kind[4] = { "fa", "fs", "fm", "fma" };
++    int last = -1;
++    for (;;) {
++        FILE* f = fopen(path, "r");
++        int v;
++        if (f) { if (fscanf(f, "%d", &v) == 1) { __atomic_store_n(&g_spu_xfloat_approx, v != 0, __ATOMIC_RELAXED);
++                     if (v != last) { fprintf(stderr, "[spu_workload] SPU xfloat %s\n", v ? "APPROXIMATE" : "exact"); last = v; } }
++                 fclose(f); }
++        FILE* o = fopen(tmp_path, "w");
++        if (o) {
++            for (int k = 0; k < 4; k++) {
++                unsigned long long c[10];
++                for (int j = 0; j < 10; j++) c[j] = __atomic_load_n(&g_spu_xfloat_shadow[k][j], __ATOMIC_RELAXED);
++                fprintf(o, "%s lanes=%llu differ=%llu ulp_sum=%llu ulp_max=%llu exact_ext=%llu in_ext=%llu "
++                           "approx_nonfinite_raw=%llu inf_times_zero=%llu signed_zero=%llu opposite_sign=%llu\n", kind[k],
++                        c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7], c[8], c[9]);
++            }
++            for (int i = 0; i < SPU_XF_SITES; i++) {
++                void* a = __atomic_load_n(&s_xf_site[i], __ATOMIC_ACQUIRE);
++                if (!a) break;
++                Dl_info di;
++                const int ok = dladdr(a, &di);
++                fprintf(o, "site %s+0x%lx count=%llu addr=%p\n", ok && di.dli_sname ? di.dli_sname : "?",
++                        ok && di.dli_saddr ? (unsigned long)((char*)a - (char*)di.dli_saddr) : 0ul,
++                        __atomic_load_n(&s_xf_site_n[i], __ATOMIC_RELAXED), a);
++            }
++            fclose(o);
++            rename(tmp_path, stats_path);
++        }
++        const struct timespec ts = { 0, 250000000L };
++        nanosleep(&ts, NULL);
++    }
++    return NULL;
++}
++__attribute__((constructor)) static void spu_xfloat_init(void)
++{
++    const char* e = getenv("PS3RECOMP_SPU_XFLOAT_APPROX");
++    g_spu_xfloat_approx = e && e[0] == '1';
++    const char* ctl = getenv("PS3RECOMP_SPU_XFLOAT_CTL");
++    if (ctl && *ctl) { pthread_t th; if (pthread_create(&th, NULL, spu_xfloat_ctl_thread, (void*)ctl) == 0) pthread_detach(th); }
++}
++#endif
++#if !defined(_WIN32)
++
++/* B4S research: PS3RECOMP_SPU_TASK_SLOTS=N (N > 0): at most N async SPU tasks run at once, on a few reused
++ * workers (spu_task_slots.h). PS3RECOMP_SPU_TASK_SPIN_US (default 50), PS3RECOMP_SPU_TASK_STALL_MS
++ * (default 4) and PS3RECOMP_SPU_TASK_STALL_MULT (default 4: the valve waits max(stall_ms, mult x mean
++ * task time)), PS3RECOMP_SPU_TASK_CPUS (e.g. 4-7). Overrides PS3RECOMP_SPU_TASK_POOL.
++ * PS3RECOMP_SPU_TASK_SLOTS_CTL=<file>: a side thread re-reads N from the file every 250 ms (0 = the task
++ * pool), so one run can switch for an in-run A/B, and writes the scheduler's counters to <file>.stats. */
++static spu_task_slots s_spu_slots = { .mu = PTHREAD_MUTEX_INITIALIZER };
++__thread spu_slot_worker* spu_slots_self;
++__thread spu_task_slots*  spu_slots_self_pool;
++static __thread int s_slot_block_depth;
++static int s_slots_want = -1;          /* N wanted (env, then the CTL thread); read lock-free */
++static void* spu_task_slots_ctl_thread(void* p)
++{
++    const char* path = (const char*)p;
++    char stats_path[1024], tmp_path[1040], line[512];
++    snprintf(stats_path, sizeof stats_path, "%s.stats", path);
++    snprintf(tmp_path, sizeof tmp_path, "%s.stats.tmp", path);
++    for (;;) {
++        FILE* f = fopen(path, "r");
++        int m;
++        if (f) { if (fscanf(f, "%d", &m) == 1) __atomic_store_n(&s_slots_want, m < 0 ? 0 : m, __ATOMIC_RELEASE); fclose(f); }
++        if (s_spu_slots.inited) {
++            spu_task_slots_stats(&s_spu_slots, line, sizeof line, 1);
++            FILE* o = fopen(tmp_path, "w");
++            if (o) { fputs(line, o); fclose(o); rename(tmp_path, stats_path); }
++        }
++        const struct timespec ts = { 0, 250000000L };
++        nanosleep(&ts, NULL);
++    }
++    return NULL;
++}
++static int spu_task_slots_enabled(void)
++{
++    static int configured;
++    static int on;                     /* last mode announced */
++    if (!__atomic_load_n(&configured, __ATOMIC_ACQUIRE)) {
++        pthread_mutex_lock(&s_spu_slots.mu);
++        if (!configured) {
++            const char* e  = ps3_env_once("PS3RECOMP_SPU_TASK_SLOTS");
++            const char* sp = ps3_env_once("PS3RECOMP_SPU_TASK_SPIN_US");
++            const char* st = ps3_env_once("PS3RECOMP_SPU_TASK_STALL_MS");
++            const char* sm = ps3_env_once("PS3RECOMP_SPU_TASK_STALL_MULT");
++            const char* ctl = ps3_env_once("PS3RECOMP_SPU_TASK_SLOTS_CTL");
++            const int n = e ? atoi(e) : 0;
++            s_spu_slots.slots = n > 0 ? (unsigned)n : 1u;
++            s_spu_slots.spin_us = sp ? (unsigned)atoi(sp) : 50u;
++            s_spu_slots.stall_ms = st ? (unsigned)atoi(st) : 4u;
++            s_spu_slots.stall_mult = sm ? (unsigned)atoi(sm) : 4u;
++            s_spu_slots.idle_ms = 2000u;
++            s_spu_slots.stack_size = (size_t)256u << 20;
++            spu_slots_parse_cpus(&s_spu_slots, ps3_env_once("PS3RECOMP_SPU_TASK_CPUS"));
++            __atomic_store_n(&s_slots_want, n > 0 ? n : 0, __ATOMIC_RELEASE);
++            if (ctl && *ctl) { pthread_t th; if (pthread_create(&th, NULL, spu_task_slots_ctl_thread, (void*)ctl) == 0) pthread_detach(th); }
++            __atomic_store_n(&configured, 1, __ATOMIC_RELEASE);
++        }
++        pthread_mutex_unlock(&s_spu_slots.mu);
++        spu_task_slots_init(&s_spu_slots, s_spu_slots.slots);
++    }
++    const int want = __atomic_load_n(&s_slots_want, __ATOMIC_ACQUIRE);
++    if (want > 0 && (unsigned)want != __atomic_load_n(&s_spu_slots.slots, __ATOMIC_RELAXED)) {
++        pthread_mutex_lock(&s_spu_slots.mu);
++        s_spu_slots.slots = (unsigned)want;
++        pthread_mutex_unlock(&s_spu_slots.mu);
++    }
++    if ((want > 0) != on || want < 0) {
++        on = want > 0;
++        fprintf(stderr, "[spu_workload] SPU task slots: %d (spin %u us, stall %u ms / x%u mean task, cpus %s)%s\n",
++                want > 0 ? want : 0, s_spu_slots.spin_us, s_spu_slots.stall_ms, s_spu_slots.stall_mult,
++                s_spu_slots.have_cpus ? "pinned" : "any", want > 0 ? "" : " -> off: the task pool runs new tasks");
++    }
++    return want > 0;
++}
++/* A task about to block in the OS gives its run slot to a queued task (nesting-safe). */
++void spu_task_slots_block_begin(void)
++{
++    if (spu_slots_self_pool && s_slot_block_depth++ == 0) spu_task_slots_block_begin_on(spu_slots_self_pool);
++}
++void spu_task_slots_block_end(void)
++{
++    if (spu_slots_self_pool && --s_slot_block_depth == 0) spu_task_slots_block_end_on(spu_slots_self_pool);
++}
++#endif
+ 
+ /* B4S: SPURS job binaries registered by guest address (tools/lift_spurs_jobs.py). A job's fingerprint covers
+  * sizeBinary bytes, which only its descriptor knows, but a binary linked into the EBOOT never moves; the first
+@@ -1840,6 +2001,9 @@
+     /* Release the global SPU-serial lock while parked so another SPU task can
+      * run (and possibly signal us); re-acquired before returning to resume. */
+     spu_serial_release();
++#ifndef _WIN32
++    spu_task_slots_block_begin();   /* B4S research: the park frees this task's run slot */
++#endif
+     spu_coh_watch watch;
+     spu_lockline_lock();
+     spu_coh_watch_add(&watch, taskset_ea + CSTS_SIGNALLED, spu_taskset_wake_written, NULL);
+@@ -1878,6 +2042,9 @@
+     if (drained) { static int _d = 0; if (PS3_LOG_FIRST(_d, 24))
+         fprintf(stderr, "[spu_workload] task %u (taskset 0x%08X) WS_DRAIN resume "
+                 "after %us (no signal)\n", taskId, taskset_ea, secs); fflush(stderr); }
++#ifndef _WIN32
++    spu_task_slots_block_end();
++#endif
+     spu_serial_acquire();       /* resume: re-take the serial lock */
+     { extern unsigned long long ps3_ms_now(void);
+       s_wait_exit_ms = ps3_ms_now(); }   /* stamp for the next entry's ran= */
+@@ -1995,6 +2162,19 @@
+      * mmap'd and committed on touch, so this reserves address space rather
+      * than memory. The default is 512 KB on Darwin, half the 1 MB that blew
+      * the guard page above. */
++    if (spu_task_slots_enabled()) {
++        if (!spu_task_slots_submit(&s_spu_slots, &j->slot_item, spu_async_pool_run, j)) {
++            free(j);
++            return 0;
++        }
++        const unsigned long long n = __atomic_add_fetch(&s_spu_task_pool_tasks, 1, __ATOMIC_RELAXED);
++        if (n == 1 || n % 2000 == 0) {
++            char line[512];
++            spu_task_slots_stats(&s_spu_slots, line, sizeof line, 0);
++            fprintf(stderr, "[spu_workload] task pool: tasks=%llu slots: %s", n, line);
++        }
++        return 1;
++    }
+     if (spu_task_pool_enabled()) {
+         if (!spu_task_pool_submit(&s_spu_task_pool, &j->pool_item, spu_async_pool_run, j)) {
+             free(j);
+diff -ruN orig/port/CMakeLists.txt B4S-PS3-sd845/port/CMakeLists.txt
+--- orig/port/CMakeLists.txt	2026-12-01 07:35:39.000000000 +0000
++++ B4S-PS3-sd845/port/CMakeLists.txt	2026-12-24 19:32:15.230880422 +0000
+@@ -264,6 +264,25 @@
+     endif()
+ endif()
+ 
++# B4S: approximate SPU floats (tools/research/apply_spu_xfloat.py) are a per-TU opt-in. PORT_SPU_XFLOAT_SWITCH_TUS
++# is a regex of the lifted SPU sources built with the run-time switch PS3RECOMP_SPU_XFLOAT_APPROX.
++# PORT_SPU_XFLOAT_EXPECT > 0 stops the configure unless exactly that many sources matched.
++set(PORT_SPU_XFLOAT_SWITCH_TUS "" CACHE STRING "Regex of SPU sources built with SPU_XFLOAT_APPROX_SWITCH")
++set(PORT_SPU_XFLOAT_EXPECT 0 CACHE STRING "Required number of matching SPU sources (0 = any)")
++if(PORT_SPU_XFLOAT_SWITCH_TUS)
++    set(_xf_count 0)
++    foreach(_src ${SPU_SOURCES})
++        if(_src MATCHES "${PORT_SPU_XFLOAT_SWITCH_TUS}")
++            set_property(SOURCE "${_src}" APPEND PROPERTY COMPILE_DEFINITIONS SPU_XFLOAT_APPROX_SWITCH)
++            math(EXPR _xf_count "${_xf_count} + 1")
++            message(STATUS "SPU xfloat:      ${_src}")
++        endif()
++    endforeach()
++    if(PORT_SPU_XFLOAT_EXPECT GREATER 0 AND NOT _xf_count EQUAL PORT_SPU_XFLOAT_EXPECT)
++        message(FATAL_ERROR "SPU xfloat: ${_xf_count} source(s) matched, expected ${PORT_SPU_XFLOAT_EXPECT}")
++    endif()
++endif()
++
+ # app.rc carries the icon, the version block and the manifest, and needs a
+ # resource compiler. Listing it as a source on a host that has none is not a
+ # link error, it is a "no rule to make" for a file nothing can consume.
+diff -ruN orig/sd845/README.md B4S-PS3-sd845/sd845/README.md
+--- orig/sd845/README.md	1970-01-01 00:00:00.000000000 +0000
++++ B4S-PS3-sd845/sd845/README.md	2026-12-24 19:35:11.205492063 +0000
+@@ -0,0 +1,37 @@
++# B4S PS3 untuk Snapdragon 845
++
++Status: **belum pernah di-build penuh atau dijalankan**, karena butuh file game milikmu.
++Performa di SD845 diperkirakan jauh di bawah nyaman dimainkan.
++
++## Perubahan dari zip asli
++- Patch SPU run slots dan float audio aproksimasi sudah diterapkan ke `engine/`.
++- `port/CMakeLists.txt`: opsi baru `PORT_SPU_XFLOAT_SWITCH_TUS` dan `PORT_SPU_XFLOAT_EXPECT`.
++- `sd845/`: skrip build satu PC, pencari plugin I3DL2, dan `env.txt`.
++
++## Yang dibutuhkan di PC
++Linux atau WSL, RAM 16 GB disarankan, ruang disk puluhan GB (perkiraan).
++Python 3 + venv, CMake, Ninja, ccache, curl, JDK 17+, Gradle 9.1, Android SDK 35, NDK r28c.
++
++## Build
++    EBOOT=~/ps3/EBOOT.elf FLASHATRAC=~/ps3/dev_flash/sys/external/flashATRAC.pic \
++    NDK=~/android-ndk-r28c ANDROID_HOME=~/Android/Sdk \
++    TURNIP=~/turnip/libvulkan_freedreno.so bash sd845/build.sh
++
++Kalau terhenti, jalankan lagi; langkah yang sudah selesai dilewati. Kalau isi `engine/tools`
++atau plugin diganti, hapus folder kerja (`~/b4s-sd845`) dulu.
++
++## Di HP
++| Lokasi di /sdcard | Isi |
++|---|---|
++| `PS3/games/BLJM61248/` | disc (`PS3_GAME/...`), file SDAT sudah didekripsi |
++| `PS3/b4s/EBOOT.elf` | EBOOT yang sama dengan yang dipakai build |
++| `PS3/b4s/dev_flash/` | firmware (`sys/external/flashATRAC.pic`) |
++| `PS3/b4s/env.txt` | salinan `sd845/env.txt` |
++| `PS3/b4s/driver/` | hanya kalau Turnip tidak dibundel; lalu pilih di launcher |
++
++Beri izin "All files access". Kalau gagal, lihat `PS3/b4s/logs/game.log`.
++
++## Cara mengukur
++1. Mainkan stage yang sama, ambil angka `[RSX FPS]` setelah beberapa menit (HP sudah panas).
++2. Ubah satu pengaturan di `env.txt` per percobaan: slots 6 lalu 4, float 1 lalu 0.
++3. Cek di log apakah baris `SPU task slots: 6` muncul.
+diff -ruN orig/sd845/build.sh B4S-PS3-sd845/sd845/build.sh
+--- orig/sd845/build.sh	1970-01-01 00:00:00.000000000 +0000
++++ B4S-PS3-sd845/sd845/build.sh	2026-12-24 19:35:11.203006460 +0000
+@@ -0,0 +1,133 @@
++#!/usr/bin/env bash
++# APK B4S PS3 (BLJM61248) untuk Snapdragon 845, dibangun di satu PC Linux/WSL.
++#
++# Wajib:
++#   EBOOT=...        EBOOT.elf hasil dekripsi dari disc BLJM61248
++#   FLASHATRAC=...   dev_flash/sys/external/flashATRAC.pic (firmware 4.93)
++#   NDK=...          Android NDK r28c
++#   ANDROID_HOME=... Android SDK (platform 35)
++# Opsional:
++#   TURNIP=...       libvulkan_freedreno.so untuk a6xx, ikut dibundel ke APK
++#   I3DL2=...        plugin reverb, kalau pencarian otomatis gagal
++#   WORK=...         folder kerja (default ~/b4s-sd845)
++#   JOBS=...         jumlah compile paralel (default dihitung dari RAM bebas)
++set -euo pipefail
++
++ROOT=$(cd "$(dirname "$0")/.." && pwd)
++: "${EBOOT:?set EBOOT=/path/EBOOT.elf}" "${FLASHATRAC:?set FLASHATRAC=/path/flashATRAC.pic}"
++: "${NDK:?set NDK=/path/android-ndk-r28c}" "${ANDROID_HOME:?set ANDROID_HOME=/path/Android/Sdk}"
++WORK=${WORK:-$HOME/b4s-sd845}
++TURNIP=${TURNIP:-}
++I3DL2=${I3DL2:-}
++ENGINE=$ROOT/engine
++TOOLCHAIN=$NDK/build/cmake/android.toolchain.cmake
++BIN=$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin
++
++for t in python3 cmake ninja ccache curl gradle; do
++    command -v "$t" >/dev/null || { echo "Belum terpasang: $t"; exit 1; }
++done
++[ -f "$TOOLCHAIN" ] || { echo "NDK tidak valid: $NDK"; exit 1; }
++[ -f "$EBOOT" ] || { echo "EBOOT tidak ada: $EBOOT"; exit 1; }
++[ "$(head -c4 "$EBOOT" | od -An -tx1 | tr -d ' \n')" = 7f454c46 ] || { echo "EBOOT belum didekripsi (bukan ELF)"; exit 1; }
++[ -f "$FLASHATRAC" ] || { echo "flashATRAC.pic tidak ada: $FLASHATRAC"; exit 1; }
++[ -z "$TURNIP" ] || [ -f "$TURNIP" ] || { echo "TURNIP tidak ada: $TURNIP"; exit 1; }
++
++mkdir -p "$WORK/eboot"
++if ! cmp -s "$EBOOT" "$WORK/eboot/EBOOT.elf"; then
++    cp "$EBOOT" "$WORK/eboot/EBOOT.elf"
++    rm -f "$WORK"/lift.ok "$WORK"/lift-android.ok "$WORK"/spujobs.ok "$WORK"/flashpic.ok
++fi
++E=$WORK/eboot/EBOOT.elf
++
++[ -d "$WORK/venv" ] || python3 -m venv "$WORK/venv"
++# shellcheck disable=SC1091
++. "$WORK/venv/bin/activate"
++python3 -m pip install -q -r "$ENGINE/requirements.txt"
++
++if [ ! -f "$WORK/lift.ok" ]; then
++    echo "== 1/6 lift PPU (lama, hasilnya sekitar 1,6 GB) =="
++    rm -rf "$WORK/lift" "$WORK/loader"
++    python3 "$ENGINE/tools/ppu_loader.py" "$E" -o "$WORK/loader"
++    python3 "$ENGINE/tools/ppu_lifter.py" "$E" --functions "$WORK/loader/EBOOT.functions.json" \
++        --hle-stubs "$WORK/loader/EBOOT.imports.json" --output "$WORK/lift"
++    touch "$WORK/lift.ok"; rm -f "$WORK/lift-android.ok"
++fi
++
++if [ ! -f "$WORK/spujobs.ok" ]; then
++    echo "== 2/6 lift SPURS job =="
++    rm -rf "$WORK/spujobs"
++    python3 "$ROOT/tools/lift_spurs_jobs.py" --elf "$E" --ps3recomp "$ENGINE" --out "$WORK/spujobs"
++    touch "$WORK/spujobs.ok"
++fi
++
++if [ ! -f "$WORK/flashpic.ok" ]; then
++    echo "== 3/6 lift plugin audio =="
++    rm -rf "$WORK/flashpic"; mkdir -p "$WORK/pic"
++    cp "$FLASHATRAC" "$WORK/pic/flashATRAC.pic"
++    if [ -n "$I3DL2" ]; then cp "$I3DL2" "$WORK/pic/i3dl2.pic"
++    else python3 "$ROOT/sd845/find_i3dl2.py" "$ENGINE" "$E" "$WORK/pic/i3dl2.pic"; fi
++    python3 "$ROOT/tools/lift_flash_pic.py" \
++        --plugin "$WORK/pic/flashATRAC.pic,0x33100,flashatrac" \
++        --plugin "$WORK/pic/i3dl2.pic,0x30000,mstreami3dl2" \
++        --host-fp 0x58A92A5AF667C0FC --ps3recomp "$ENGINE" --out "$WORK/flashpic"
++    touch "$WORK/flashpic.ok"
++fi
++
++if [ ! -f "$WORK/lift-android.ok" ]; then
++    echo "== 4/6 salinan lift untuk Android =="
++    rm -rf "$WORK/lift-android"; cp -a "$WORK/lift" "$WORK/lift-android"
++    python3 "$ROOT/tools/patch_lift_optnone.py" --lift "$WORK/lift-android" \
++        func_0003C7F0 func_0003C848 func_0003D830
++    python3 "$ROOT/tools/patch_lift_native.py" --lift "$WORK/lift-android" func_00FBF4A8=ppu_native_memmove
++    touch "$WORK/lift-android.ok"
++fi
++
++echo "== 5/6 dependensi dan libmain.so (bagian paling lama) =="
++if [ ! -f "$WORK/deps/glslang/lib/cmake/glslang/glslang-config.cmake" ]; then
++    NDK=$NDK LOCK=$WORK/lock bash "$ROOT/android-app/tools/rn_android_deps.sh" "$WORK/deps"
++fi
++
++# Tiap chunk lift butuh sekitar 3,5 GB RAM di clang.
++if [ -z "${JOBS:-}" ]; then
++    avail=$(awk '/MemAvailable/ {print int($2/1048576)}' /proc/meminfo)
++    JOBS=$(( (avail - 1) / 4 )); [ "$JOBS" -ge 1 ] || JOBS=1
++    cpus=$(nproc); [ "$JOBS" -le "$cpus" ] || JOBS=$cpus
++fi
++
++B=$WORK/build
++# MultiStream, flashATRAC, dan I3DL2: satu-satunya kode SPU yang boleh pakai float aproksimasi.
++XF='spu_3cf4c9b0f16120088efca79e20d2b2450259271350d86a64bed6bb135785a9ee/|flashatrac/|mstreami3dl2/'
++cmake -S "$ROOT/port" -B "$B" -G Ninja \
++    -DCMAKE_TOOLCHAIN_FILE="$TOOLCHAIN" -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-30 \
++    -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
++    -DPS3RECOMP_DIR="$ENGINE" -DRECOMP_DIR="$WORK/lift-android" "-DPORT_RECOMP_OPT=-O1;-g0" \
++    -DPORT_SPU_INPUTS="$E" \
++    -DPS3RECOMP_SPU_EXTRA_FUNCS=spu_76bc0d5cecb487b1f45a93f4e011062ca2e4842d495793144d36941bc22446a6=0x1D718 \
++    -DPORT_SPU_JOBS_DIR="$WORK/spujobs" -DPORT_SPU_FLASH_PIC_DIR="$WORK/flashpic" \
++    -DPORT_ANDROID_CPU=cortex-a75 "-DPORT_SPU_XFLOAT_SWITCH_TUS=$XF" -DPORT_SPU_XFLOAT_EXPECT=3 \
++    -DPS3RECOMP_RSX_VULKAN=ON -DPORT_ANDROID_APP=ON \
++    -DSDL2_DIR="$WORK/deps/sdl2/lib/cmake/SDL2" -Dglslang_DIR="$WORK/deps/glslang/lib/cmake/glslang"
++echo "compile dengan -j$JOBS"
++cmake --build "$B" -j"$JOBS"
++
++# Pastikan flag float benar-benar sampai ke objeknya.
++n=0
++while IFS= read -r o; do
++    if "$BIN/llvm-nm" "$o" | grep -q g_spu_xfloat_approx; then n=$((n + 1)); fi
++done < <(find "$B/CMakeFiles/MyGameRecomp.dir" -name 'spu_recomp.c.o' | grep -E "$XF")
++[ "$n" -eq 3 ] || { echo "Float aproksimasi hanya aktif di $n dari 3 objek"; exit 1; }
++
++echo "== 6/6 APK =="
++N=$ROOT/android-app/build/native
++LIBS=$N/jniLibs/arm64-v8a
++rm -rf "$N"; mkdir -p "$LIBS" "$N/assets/gpu_driver"
++"$BIN/llvm-strip" --strip-unneeded -o "$LIBS/libmain.so" "$B/libmain.so"
++for h in libhook_impl.so libmain_hook.so libfile_redirect_hook.so libgsl_alloc_hook.so; do
++    src=$(find "$B/adrenotools" -name "$h" -print -quit)
++    [ -n "$src" ] || { echo "Hook tidak ditemukan: $h"; exit 1; }
++    "$BIN/llvm-strip" --strip-unneeded -o "$LIBS/$h" "$src"
++done
++[ -z "$TURNIP" ] || cp "$TURNIP" "$N/assets/gpu_driver/"
++gradle -p "$ROOT/android-app" assembleRelease -Pb4sVersionCode=3 -Pb4sVersionName=0.1.1-sd845
++cp "$ROOT/android-app/app/build/outputs/apk/release/"*.apk "$WORK/b4s-ps3-sd845.apk"
++echo "Selesai: $WORK/b4s-ps3-sd845.apk"
+diff -ruN orig/sd845/env.txt B4S-PS3-sd845/sd845/env.txt
+--- orig/sd845/env.txt	1970-01-01 00:00:00.000000000 +0000
++++ B4S-PS3-sd845/sd845/env.txt	2026-12-24 19:35:11.204679991 +0000
+@@ -0,0 +1,9 @@
++# Snapdragon 845: salin ke /sdcard/PS3/b4s/env.txt
++# Core besar (Cortex-A75) ada di cpu4-7.
++PS3RECOMP_SPU_TASK_SLOTS=6
++PS3RECOMP_SPU_TASK_CPUS=4-7
++PS3RECOMP_SPU_XFLOAT_APPROX=1
++# FPS dicatat tiap detik di logs/game.log (baris "[RSX FPS]").
++PS3RECOMP_VK_FPS=1
++# Eksperimen renderer, belum terbukti. Hapus # untuk dibandingkan.
++#VK_DRAW_BATCH=1
+diff -ruN orig/sd845/find_i3dl2.py B4S-PS3-sd845/sd845/find_i3dl2.py
+--- orig/sd845/find_i3dl2.py	1970-01-01 00:00:00.000000000 +0000
++++ B4S-PS3-sd845/sd845/find_i3dl2.py	2026-12-24 19:35:11.201440914 +0000
+@@ -0,0 +1,24 @@
++#!/usr/bin/env python3
++"""Cari plugin reverb I3DL2 (SPU ELF, entry 0x98, dimuat di alamat 0) di EBOOT.elf.
++Pemakaian: find_i3dl2.py ENGINE_DIR EBOOT.elf OUT.pic"""
++import os, sys
++
++if len(sys.argv) != 4:
++    sys.exit(__doc__)
++engine, eboot, out = sys.argv[1:]
++sys.path.insert(0, os.path.join(engine, "tools"))
++from spu_elf import scan_spu_candidates   # noqa: E402
++
++buf = open(eboot, "rb").read()
++found = {}
++for off, info, _err in scan_spu_candidates(buf):
++    if info and info["entry"] == 0x98:
++        blob = buf[off:off + info["size"]]
++        found.setdefault(blob, off)           # salinan identik dihitung sekali
++if len(found) != 1:
++    where = ", ".join("0x%X (%d B)" % (o, len(b)) for b, o in found.items()) or "tidak ada"
++    sys.exit("I3DL2: butuh tepat 1 kandidat, dapat %d: %s. "
++             "Ekstrak sendiri lalu set I3DL2=/path/file.pic" % (len(found), where))
++blob, off = next(iter(found.items()))
++open(out, "wb").write(blob)
++print("I3DL2: offset 0x%X, %d byte -> %s" % (off, len(blob), out))
